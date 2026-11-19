@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"xui-recharge/internal/observability"
 )
 
 type Client struct {
@@ -162,21 +164,30 @@ func (c *Client) CreatePayment(ctx context.Context, outTradeNo, name, money stri
 	}
 	values.Set("sign", Sign(values, c.clientSecret, c.privateKey))
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint("/epay/pay/submit.php"), strings.NewReader(values.Encode()))
+	requestBody := values.Encode()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint("/epay/pay/submit.php"), strings.NewReader(requestBody))
 	if err != nil {
 		return "", fmt.Errorf("build LDC payment request: %w", err)
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("Accept", "application/json, text/plain, */*")
+	started := observability.LogOutgoingRequest(ctx, "LDC", request, requestBody)
 	response, err := c.httpClient.Do(request)
 	if err != nil && response == nil {
+		observability.LogOutgoingError(ctx, "LDC", request, started, err)
 		return "", fmt.Errorf("submit LDC payment: %w", err)
 	}
 	if response == nil {
-		return "", errors.New("LDC returned no response")
+		noResponseErr := errors.New("LDC returned no response")
+		observability.LogOutgoingError(ctx, "LDC", request, started, noResponseErr)
+		return "", noResponseErr
 	}
 	defer response.Body.Close()
 	body, readErr := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	observability.LogOutgoingResponse(ctx, "LDC", request, response.StatusCode, response.Header, string(body), started, readErr)
+	if err != nil {
+		observability.LogOutgoingError(ctx, "LDC", request, started, err)
+	}
 	if readErr != nil {
 		return "", fmt.Errorf("read LDC payment response: %w", readErr)
 	}
@@ -244,12 +255,15 @@ func (c *Client) QueryOrder(ctx context.Context, outTradeNo string) (Order, erro
 		return Order{}, err
 	}
 	request.Header.Set("Accept", "application/json")
+	started := observability.LogOutgoingRequest(ctx, "LDC", request, "")
 	response, err := c.httpClient.Do(request)
 	if err != nil {
+		observability.LogOutgoingError(ctx, "LDC", request, started, err)
 		return Order{}, fmt.Errorf("query LDC order: %w", err)
 	}
 	defer response.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	observability.LogOutgoingResponse(ctx, "LDC", request, response.StatusCode, response.Header, string(body), started, err)
 	if err != nil {
 		return Order{}, fmt.Errorf("read LDC order response: %w", err)
 	}
@@ -305,18 +319,22 @@ func (c *Client) Refund(ctx context.Context, tradeNo, money string) error {
 		"trade_no": {tradeNo},
 		"money":    {money},
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint("/epay/api.php"), strings.NewReader(values.Encode()))
+	requestBody := values.Encode()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint("/epay/api.php"), strings.NewReader(requestBody))
 	if err != nil {
 		return fmt.Errorf("build LDC refund request: %w", err)
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("Accept", "application/json")
+	started := observability.LogOutgoingRequest(ctx, "LDC", request, requestBody)
 	response, err := c.httpClient.Do(request)
 	if err != nil {
+		observability.LogOutgoingError(ctx, "LDC", request, started, err)
 		return &RefundOutcomeUnknownError{Err: err}
 	}
 	defer response.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	observability.LogOutgoingResponse(ctx, "LDC", request, response.StatusCode, response.Header, string(body), started, err)
 	if err != nil {
 		return &RefundOutcomeUnknownError{Err: err}
 	}

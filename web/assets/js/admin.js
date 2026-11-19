@@ -55,6 +55,20 @@ function bytes(value) {
 function usedBytes(value) {
   return `${(value / (1024 ** 3)).toLocaleString('zh-CN', {maximumFractionDigits: 2})} GiB`;
 }
+function resetSnapshotDetails(snapshot) {
+  const expiry = snapshot.expiryTime ? date(snapshot.expiryTime) : '无限期';
+  const enabled = snapshot.hasEnabled ? (snapshot.enabled ? '启用' : '停用') : '未知';
+  const traffic = snapshot.hasTrafficBreakdown
+    ? `上行 ${usedBytes(snapshot.uploadBytes)}，下行 ${usedBytes(snapshot.downloadBytes)}`
+    : '上下行流量未知（面板未提供完整数据）';
+  return [
+    `有效期：${expiry}`,
+    `总流量：${bytes(snapshot.totalBytes)}`,
+    `已用流量：${usedBytes(snapshot.usedBytes)}`,
+    `流量明细：${traffic}`,
+    `账号状态：${enabled}`
+  ].join('\n');
+}
 function date(value) {
   if (!value) return '—';
   return new Intl.DateTimeFormat('zh-CN', {dateStyle: 'medium', timeStyle: 'short', timeZone: appTimezone}).format(new Date(value));
@@ -98,7 +112,7 @@ function clientResetActions(row) {
   if (row.status === 'PAYMENT_PENDING' && row.paymentStatus === 'PENDING') add('confirm-payment', '手动确认收款');
   if (row.paymentStatus === 'SUCCESS') {
     add('refund', '发起全额退款');
-    if (row.status === 'REVIEW_REQUIRED') add('confirm-success', '核验并确认完成');
+    if (row.status === 'REVIEW_REQUIRED') add('verify-success', '核验面板状态');
   }
   if (row.paymentStatus === 'AMOUNT_MISMATCH') add('refund', '发起全额退款');
   if (row.paymentStatus === 'REFUND_UNCERTAIN') add('confirm-refund', '确认已退款');
@@ -207,6 +221,43 @@ document.addEventListener('click', (event) => {
   if (action) {
     const orderNo = action.dataset.orderNo;
     const kind = action.dataset.resetAction;
+    if (kind === 'verify-success') {
+      api(`/api/admin/client-resets/${encodeURIComponent(orderNo)}/verify`)
+        .then((check) => {
+          const summary = [
+            check.matchesExpected ? '核验结果：当前面板状态符合订单预期。' : '核验结果：当前面板状态未达到订单预期。',
+            `检查时间：${date(check.checkedAt)}`,
+            '',
+            '订单预期：',
+            resetSnapshotDetails(check.expected),
+            '',
+            '面板当前状态：',
+            resetSnapshotDetails(check.current),
+            ...(check.mismatches.length ? ['', '未通过项目：', ...check.mismatches.map((item) => `• ${item}`)] : [])
+          ].join('\n');
+          window.alert(summary);
+          const overrideMismatch = !check.matchesExpected;
+          if (overrideMismatch && !window.confirm('面板状态与订单预期有差异。只有你已在 3x-ui 面板人工核实本次重置确已完成，才应继续确认成功。是否继续？')) return;
+          const defaultNote = overrideMismatch
+            ? '已人工核验，确认重置已完成；差异原因：'
+            : '';
+          const note = prompt(
+            overrideMismatch
+              ? '请补充人工核验依据和差异原因。说明需保留“人工核验”“重置已完成”，并填写“差异原因：”后的内容；提交时服务会重新读取并保存当前面板状态。'
+              : '核验时面板状态符合订单预期。请填写人工确认说明；提交时服务会再次读取面板。',
+            defaultNote
+          );
+          if (!note?.trim()) return;
+          return api(`/api/admin/client-resets/${encodeURIComponent(orderNo)}/confirm-success`, {
+            method:'POST', body:JSON.stringify({note, overrideMismatch})
+          }).then(() => {
+            notify('已手动确认重置成功','success');
+            renderClientResets();
+          });
+        })
+        .catch((error) => notify(error.message,'error'));
+      return;
+    }
     let note = '';
     let endpoint = '';
     let payload = {};
@@ -227,11 +278,6 @@ document.addEventListener('click', (event) => {
       note = prompt('请先在 LDC 核对全额退款已完成，再填写包含“LDC 退款”的核对说明：', '已在 LDC 核实全额退款成功。');
       if (note === null || !note.trim()) return;
       endpoint = 'confirm-refund';
-      payload = {note};
-    } else if (kind === 'confirm-success') {
-      note = prompt('系统会读取面板并核对套餐额度、期限和流量归零。请填写人工确认说明：');
-      if (note === null || !note.trim()) return;
-      endpoint = 'confirm-success';
       payload = {note};
     } else if (kind === 'reconcile') {
       note = prompt('系统会确认面板额度、期限和启用状态与操作前一致后解除订单。请填写核对说明：', '已复核面板当前状态与操作前一致，确认本次重置未执行。');

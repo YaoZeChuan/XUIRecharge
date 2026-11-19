@@ -15,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"xui-recharge/internal/config"
+	"xui-recharge/internal/observability"
 	"xui-recharge/internal/security"
 	"xui-recharge/internal/service"
 	ui "xui-recharge/web"
@@ -85,6 +86,7 @@ func NewRouter(app *service.App, cfg config.Config, logger *slog.Logger) *gin.En
 	admin.POST("/auth/change-password", api.changePassword)
 	admin.GET("/dashboard", api.dashboard)
 	admin.GET("/client-resets", api.listClientResets)
+	admin.GET("/client-resets/:orderNo/verify", api.verifyClientResetPanel)
 	admin.POST("/client-resets/:orderNo/reconcile", api.reconcileClientReset)
 	admin.POST("/client-resets/:orderNo/confirm-payment", api.confirmClientResetPayment)
 	admin.POST("/client-resets/:orderNo/confirm-success", api.confirmClientResetSuccess)
@@ -191,14 +193,35 @@ func (s *apiServer) cancelClientResetOrder(c *gin.Context) {
 }
 
 func (s *apiServer) ldcNotify(c *gin.Context) {
+	started := time.Now()
+	s.logger.Info("incoming external API request",
+		"provider", "LDC",
+		"operation", "payment notification",
+		"request_id", c.GetString("requestID"),
+		"method", c.Request.Method,
+		"url", c.Request.URL.String(),
+		"headers", c.Request.Header,
+		"body", "",
+	)
+	respond := func(status int, body string) {
+		s.logger.Info("incoming external API response",
+			"provider", "LDC",
+			"operation", "payment notification",
+			"request_id", c.GetString("requestID"),
+			"status", status,
+			"body", body,
+			"latency_ms", time.Since(started).Milliseconds(),
+		)
+		c.String(status, "%s", body)
+	}
 	if s.app.LDC == nil {
-		c.String(http.StatusServiceUnavailable, "fail")
+		respond(http.StatusServiceUnavailable, "fail")
 		return
 	}
 	orderNumbers := c.Request.URL.Query()["out_trade_no"]
 	if len(orderNumbers) != 1 || len(strings.TrimSpace(orderNumbers[0])) < 20 || len(strings.TrimSpace(orderNumbers[0])) > 64 {
 		s.logger.Warn("reject LDC payment notification without a valid order number")
-		c.String(http.StatusBadRequest, "fail")
+		respond(http.StatusBadRequest, "fail")
 		return
 	}
 	orderNo := strings.TrimSpace(orderNumbers[0])
@@ -207,11 +230,11 @@ func (s *apiServer) ldcNotify(c *gin.Context) {
 		order, readErr := s.app.ClientResetOrder(c.Request.Context(), orderNo)
 		if readErr != nil || order.PaymentStatus != "SUCCESS" {
 			s.logger.Error("process LDC payment notification", "order_no", orderNo, "error", err)
-			c.String(http.StatusInternalServerError, "fail")
+			respond(http.StatusInternalServerError, "fail")
 			return
 		}
 	}
-	c.String(http.StatusOK, "success")
+	respond(http.StatusOK, "success")
 }
 
 func (s *apiServer) login(c *gin.Context) {
@@ -311,6 +334,15 @@ func (s *apiServer) listClientResets(c *gin.Context) {
 	write(c, http.StatusOK, "OK", "获取成功", gin.H{"items": items, "total": total, "limit": limit, "offset": offset})
 }
 
+func (s *apiServer) verifyClientResetPanel(c *gin.Context) {
+	result, err := s.app.VerifyClientResetPanel(c.Request.Context(), c.Param("orderNo"))
+	if err != nil {
+		writeError(c, err, http.StatusBadRequest)
+		return
+	}
+	write(c, http.StatusOK, "OK", "面板状态核验完成", result)
+}
+
 func (s *apiServer) reconcileClientReset(c *gin.Context) {
 	var input struct {
 		Note string `json:"note"`
@@ -344,13 +376,14 @@ func (s *apiServer) confirmClientResetPayment(c *gin.Context) {
 
 func (s *apiServer) confirmClientResetSuccess(c *gin.Context) {
 	var input struct {
-		Note string `json:"note"`
+		Note             string `json:"note"`
+		OverrideMismatch bool   `json:"overrideMismatch"`
 	}
 	if !bind(c, &input) {
 		return
 	}
 	admin := c.MustGet("admin").(service.Admin)
-	if err := s.app.AdminConfirmClientResetSuccess(c.Request.Context(), admin.ID, c.ClientIP(), c.Param("orderNo"), input.Note); err != nil {
+	if err := s.app.AdminConfirmClientResetSuccess(c.Request.Context(), admin.ID, c.ClientIP(), c.Param("orderNo"), input.Note, input.OverrideMismatch); err != nil {
 		writeError(c, err, http.StatusBadRequest)
 		return
 	}
@@ -510,6 +543,7 @@ func requestContext(logger *slog.Logger) gin.HandlerFunc {
 		}
 		c.Set("requestID", id)
 		c.Header("X-Request-ID", id)
+		c.Request = c.Request.WithContext(observability.WithRequestID(c.Request.Context(), id))
 		c.Next()
 	}
 }

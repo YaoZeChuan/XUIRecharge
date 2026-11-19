@@ -11,6 +11,37 @@ import (
 	"xui-recharge/internal/panel"
 )
 
+type ClientResetPanelVerification struct {
+	Expected        Snapshot `json:"expected"`
+	Current         Snapshot `json:"current"`
+	MatchesExpected bool     `json:"matchesExpected"`
+	Mismatches      []string `json:"mismatches"`
+	CheckedAt       int64    `json:"checkedAt"`
+}
+
+func (a *App) VerifyClientResetPanel(ctx context.Context, orderNo string) (ClientResetPanelVerification, error) {
+	order, err := a.clientResetOrder(ctx, strings.TrimSpace(orderNo))
+	if err != nil || order.Status != "REVIEW_REQUIRED" {
+		return ClientResetPanelVerification{}, errors.New("只有待核对订单可以读取面板状态")
+	}
+	if order.PaymentStatus != "SUCCESS" {
+		return ClientResetPanelVerification{}, errors.New("只有已付款订单可以核验重置状态")
+	}
+	client, err := a.Panel.GetClient(ctx, order.ClientEmail)
+	if err != nil || !strings.EqualFold(client.Email, order.ClientEmail) {
+		return ClientResetPanelVerification{}, errors.New("无法读取面板客户端，订单仍保持待核对")
+	}
+	current := clientSnapshot(client)
+	mismatches := clientResetExpectedMismatches(order.Expected, client)
+	return ClientResetPanelVerification{
+		Expected:        order.Expected,
+		Current:         current,
+		MatchesExpected: len(mismatches) == 0,
+		Mismatches:      mismatches,
+		CheckedAt:       a.nowMS(),
+	}, nil
+}
+
 func (a *App) AdminConfirmClientResetPayment(ctx context.Context, adminID int64, ip, orderNo, tradeNo, note string) error {
 	orderNo = strings.TrimSpace(orderNo)
 	tradeNo = strings.TrimSpace(tradeNo)
@@ -55,7 +86,7 @@ func (a *App) AdminConfirmClientResetPayment(ctx context.Context, adminID int64,
 	return nil
 }
 
-func (a *App) AdminConfirmClientResetSuccess(ctx context.Context, adminID int64, ip, orderNo, note string) error {
+func (a *App) AdminConfirmClientResetSuccess(ctx context.Context, adminID int64, ip, orderNo, note string, overrideMismatch bool) error {
 	a.ldcMu.Lock()
 	defer a.ldcMu.Unlock()
 	note = strings.TrimSpace(note)
@@ -73,10 +104,23 @@ func (a *App) AdminConfirmClientResetSuccess(ctx context.Context, adminID int64,
 	if err != nil || !strings.EqualFold(client.Email, order.ClientEmail) {
 		return errors.New("无法读取面板客户端，订单仍保持待核对")
 	}
-	if !clientResetMatchesExpected(order.Expected, client) {
-		return errors.New("当前面板状态未达到订单预期，不能确认重置成功")
+	mismatches := clientResetExpectedMismatches(order.Expected, client)
+	if len(mismatches) > 0 && !overrideMismatch {
+		return fmt.Errorf("当前面板状态未达到订单预期，不能确认重置成功：%s", strings.Join(mismatches, "；"))
 	}
-	return a.finishAdminClientResetReview(ctx, adminID, ip, order, note, "client_reset.confirm_applied", "SUCCESS", "MANUALLY_CONFIRMED", "管理员已核验面板状态与订单预期一致，手动确认重置成功。", clientSnapshot(client), "SUCCESS", "SUCCESS")
+	action := "client_reset.confirm_applied"
+	requestState := "MANUALLY_CONFIRMED"
+	message := "管理员已核验面板状态与订单预期一致，手动确认重置成功。"
+	if len(mismatches) > 0 {
+		_, reason, hasReason := strings.Cut(note, "差异原因：")
+		if !strings.Contains(note, "人工核验") || !strings.Contains(note, "重置已完成") || !hasReason || strings.TrimSpace(reason) == "" {
+			return errors.New("面板状态与订单预期有差异时，请保留“人工核验”“重置已完成”，并填写“差异原因：”后的核对依据")
+		}
+		action = "client_reset.confirm_applied_override"
+		requestState = "MANUALLY_CONFIRMED_WITH_DIFFERENCES"
+		message = "管理员已人工核验并确认重置完成；确认时的面板状态与订单预期存在差异，详情见核验快照和审计记录。"
+	}
+	return a.finishAdminClientResetReview(ctx, adminID, ip, order, note, action, "SUCCESS", requestState, message, clientSnapshot(client), "SUCCESS", "SUCCESS")
 }
 
 func (a *App) AdminRefundClientReset(ctx context.Context, adminID int64, ip, orderNo, note string) error {
@@ -196,12 +240,29 @@ func (a *App) finishAdminClientResetReview(ctx context.Context, adminID int64, i
 	return tx.Commit()
 }
 
-func clientResetMatchesExpected(expected Snapshot, client panel.Client) bool {
-	if expected.ExpiryMS != client.ExpiryMS || expected.TotalBytes != client.TotalBytes || expected.HasEnabled != client.HasEnabled {
-		return false
+func clientResetExpectedMismatches(expected Snapshot, client panel.Client) []string {
+	var mismatches []string
+	if expected.ExpiryMS != client.ExpiryMS {
+		mismatches = append(mismatches, "有效期与订单预期不一致")
 	}
-	if expected.HasEnabled && expected.Enabled != client.Enabled {
-		return false
+	if expected.TotalBytes != client.TotalBytes {
+		mismatches = append(mismatches, "总流量额度与订单预期不一致")
 	}
-	return client.HasTrafficBreakdown && client.UploadBytes == 0 && client.DownloadBytes == 0
+	if expected.HasEnabled != client.HasEnabled {
+		mismatches = append(mismatches, "面板未返回可核对的启用状态")
+	}
+	if expected.HasEnabled && client.HasEnabled && expected.Enabled != client.Enabled {
+		mismatches = append(mismatches, "账号启用状态与订单预期不一致")
+	}
+	if !client.HasTrafficBreakdown {
+		mismatches = append(mismatches, "面板未提供完整的上下行流量，无法确认流量已清零")
+	} else {
+		if client.UploadBytes != 0 {
+			mismatches = append(mismatches, fmt.Sprintf("上行流量尚未清零（当前 %d 字节）", client.UploadBytes))
+		}
+		if client.DownloadBytes != 0 {
+			mismatches = append(mismatches, fmt.Sprintf("下行流量尚未清零（当前 %d 字节）", client.DownloadBytes))
+		}
+	}
+	return mismatches
 }

@@ -13,9 +13,11 @@
 - 每次重置写入可核查的订单；结果不确定时保留待核对状态，服务重启后不会自动重发面板请求。
 - 面板明确拒绝写入且核验客户端额度、期限和启用状态均未变化时，订单记为失败并允许再次提交；待核对订单可由管理员实时核验后解除，记录保留以便追溯。
 - 管理员可查看重置统计、重置记录和面板客户端，也可检查面板连接、修改密码并下载数据库备份。
+- 待核对订单支持实时读取面板状态并显示与订单预期的差异；只有管理员明确确认、填写人工核验依据和差异原因后，才可在状态不一致时手动确认完成，当前面板快照和说明会留存审计。
 - LDC 支付成功后才执行面板重置；支付回调与后台定时查单共用同一幂等状态转换。
 - 付款已确认但面板写入失败或结果无法核实时，订单会进入待核对，不会自动重放面板写入。管理员可在后台核验并手动确认已完成，也可随时向 LDC 发起全额退款；退款请求结果不确定时，可先在 LDC 核对后手动确认，并保留审计记录。
 - SQLite 使用 WAL、外键、忙等待和单连接池；页面通过 Go `embed` 内嵌，生产环境不需要安装 Node.js。
+- 面板和 LDC 调用会把完整 URL、请求头/体、响应状态、响应头/体及耗时写入应用日志；按调试要求不脱敏，日志可能包含令牌、Cookie、商城密钥、签名和支付链接。
 
 ## 本地运行
 
@@ -107,6 +109,7 @@ GET  /api/public/ldc/notify
 ```text
 GET  /api/admin/dashboard
 GET  /api/admin/client-resets
+GET  /api/admin/client-resets/{orderNo}/verify
 POST /api/admin/client-resets/{orderNo}/reconcile
 POST /api/admin/client-resets/{orderNo}/confirm-payment
 POST /api/admin/client-resets/{orderNo}/confirm-success

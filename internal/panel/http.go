@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"xui-recharge/internal/observability"
 )
 
 type API struct {
@@ -620,11 +622,13 @@ func (a *API) requestJSON(ctx context.Context, method, path string, body, target
 		return fmt.Errorf("build panel URL: %w", err)
 	}
 	var payload io.Reader
+	requestBody := ""
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
 			return fmt.Errorf("encode panel request: %w", err)
 		}
+		requestBody = string(data)
 		payload = bytes.NewReader(data)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u, payload)
@@ -639,12 +643,20 @@ func (a *API) requestJSON(ctx context.Context, method, path string, body, target
 	if a.cookie != "" {
 		req.Header.Set("Cookie", a.cookie)
 	}
+	started := observability.LogOutgoingRequest(ctx, "3x-ui panel", req, requestBody)
 	resp, err := a.client.Do(req)
 	if err != nil {
+		if resp != nil {
+			defer resp.Body.Close()
+			data, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+			observability.LogOutgoingResponse(ctx, "3x-ui panel", req, resp.StatusCode, resp.Header, string(data), started, readErr)
+		}
+		observability.LogOutgoingError(ctx, "3x-ui panel", req, started, err)
 		return fmt.Errorf("panel request outcome is uncertain: %w", err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	observability.LogOutgoingResponse(ctx, "3x-ui panel", req, resp.StatusCode, resp.Header, string(data), started, err)
 	if err != nil {
 		return fmt.Errorf("read panel response: %w", err)
 	}
