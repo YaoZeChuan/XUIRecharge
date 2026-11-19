@@ -51,17 +51,23 @@ func (a *App) AdminConfirmClientResetPayment(ctx context.Context, adminID int64,
 		return errors.New("请提供 LDC 交易号，并填写包含“LDC 收款”的核对说明")
 	}
 	order, err := a.clientResetOrder(ctx, orderNo)
-	if err != nil || order.Status != "PAYMENT_PENDING" || order.PaymentStatus != "PENDING" {
-		return errors.New("只有等待付款的订单可以手动确认收款")
+	if err != nil || (order.Status != "PAYMENT_PENDING" && order.Status != "CANCELLED") || order.PaymentStatus != "PENDING" {
+		return errors.New("只有等待付款或已取消但尚未收款的订单可以手动确认收款")
 	}
 	money := fmt.Sprintf("%d.00", order.Plan.PointsCost)
+	newStatus := "PAYMENT_CONFIRMED"
+	message := ""
+	if order.Status == "CANCELLED" {
+		newStatus = "REVIEW_REQUIRED"
+		message = "管理员在 LDC 确认收款；该订单此前已取消，系统未自动执行重置，请管理员核对面板状态并决定完成或退款。"
+	}
 	now := a.nowMS()
 	tx, err := a.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE client_reset_orders SET payment_status='SUCCESS',payment_trade_no=?,payment_money=?,status='PAYMENT_CONFIRMED',payment_checked_at=?,updated_at=? WHERE order_no=? AND status='PAYMENT_PENDING' AND payment_status='PENDING'`, tradeNo, money, now, now, orderNo)
+	result, err := tx.ExecContext(ctx, `UPDATE client_reset_orders SET payment_status='SUCCESS',payment_trade_no=?,payment_money=?,status=?,error_message=?,payment_checked_at=?,updated_at=? WHERE order_no=? AND status=? AND payment_status='PENDING'`, tradeNo, money, newStatus, message, now, now, orderNo, order.Status)
 	if err != nil {
 		return err
 	}
@@ -82,7 +88,9 @@ func (a *App) AdminConfirmClientResetPayment(ctx context.Context, adminID int64,
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	a.schedulePaidClientReset(orderNo)
+	if newStatus == "PAYMENT_CONFIRMED" {
+		a.schedulePaidClientReset(orderNo)
+	}
 	return nil
 }
 

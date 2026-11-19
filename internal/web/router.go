@@ -371,7 +371,7 @@ func (s *apiServer) confirmClientResetPayment(c *gin.Context) {
 		writeError(c, err, http.StatusBadRequest)
 		return
 	}
-	write(c, http.StatusOK, "OK", "已确认 LDC 收款，重置任务已排队", nil)
+	write(c, http.StatusOK, "OK", "已确认 LDC 收款，请刷新订单状态", nil)
 }
 
 func (s *apiServer) confirmClientResetSuccess(c *gin.Context) {

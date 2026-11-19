@@ -23,6 +23,8 @@ var clientResetPlans = map[string]ClientResetPlan{
 	"300g": {Code: "300g", Name: "300 GB", TrafficBytes: 300 * gib, PointsCost: 300, DurationMonths: 1},
 }
 
+const cancelledOrderPollWindow = 24 * time.Hour
+
 var ErrClientResetRejected = errors.New("客户端重置请求无法执行")
 
 func rejectClientReset(message string) error {
@@ -304,7 +306,7 @@ func (a *App) CancelClientResetOrderForSubscriptionID(ctx context.Context, order
 		}
 	}
 
-	message := "客户已取消本地订单。LDC 不提供关闭未付款订单的接口，旧支付页面仍可能完成付款；若之后收款，订单将转为待核对且不会自动充值。"
+	message := "客户已取消本地订单。LDC 不提供关闭未付款订单的接口，旧支付页面仍可能完成付款；后台主动查单持续 24 小时，之后依赖 LDC 回调或管理员手动核对；若之后收款，订单将转为待核对且不会自动充值。"
 	result, err := a.DB.ExecContext(ctx, `UPDATE client_reset_orders SET status='CANCELLED',external_request_state='CANCELLED_BY_CLIENT',error_message=?,payment_checked_at=0,updated_at=? WHERE order_no=? AND status='PAYMENT_PENDING' AND payment_status='PENDING'`, message, a.nowMS(), orderNo)
 	if err != nil {
 		return ClientResetResult{}, errors.New("取消订单失败，请刷新后查询")
@@ -555,7 +557,8 @@ func (a *App) PollLDCPaymentOrders(ctx context.Context) error {
 	}
 
 	cutoff := a.nowMS() - int64(a.Cfg.LDC.PollIntervalSeconds)*1000
-	rows, err = a.DB.QueryContext(ctx, `SELECT order_no FROM client_reset_orders WHERE status IN ('PAYMENT_PENDING','CANCELLED') AND payment_status='PENDING' AND (payment_checked_at=0 OR payment_checked_at<=?) ORDER BY payment_checked_at,created_at LIMIT 50`, cutoff)
+	cancelledCutoff := a.nowMS() - int64(cancelledOrderPollWindow/time.Millisecond)
+	rows, err = a.DB.QueryContext(ctx, `SELECT order_no FROM client_reset_orders WHERE payment_status='PENDING' AND (status='PAYMENT_PENDING' OR (status='CANCELLED' AND updated_at>=?)) AND (payment_checked_at=0 OR payment_checked_at<=?) ORDER BY payment_checked_at,created_at LIMIT 50`, cancelledCutoff, cutoff)
 	if err != nil {
 		return errors.Join(append(failures, err)...)
 	}
@@ -575,7 +578,7 @@ func (a *App) PollLDCPaymentOrders(ctx context.Context) error {
 	rows.Close()
 	for _, orderNo := range pending {
 		checked := a.nowMS()
-		_, _ = a.DB.ExecContext(ctx, `UPDATE client_reset_orders SET payment_checked_at=? WHERE order_no=? AND status IN ('PAYMENT_PENDING','CANCELLED') AND payment_status='PENDING'`, checked, orderNo)
+		_, _ = a.DB.ExecContext(ctx, `UPDATE client_reset_orders SET payment_checked_at=? WHERE order_no=? AND payment_status='PENDING' AND (status='PAYMENT_PENDING' OR (status='CANCELLED' AND updated_at>=?))`, checked, orderNo, cancelledCutoff)
 		providerOrder, err := a.LDC.QueryOrder(ctx, orderNo)
 		if err != nil {
 			if !errors.Is(err, ldc.ErrOrderNotFound) {

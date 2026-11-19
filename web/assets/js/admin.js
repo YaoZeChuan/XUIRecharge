@@ -109,7 +109,7 @@ function clientResetActions(row) {
   const buttons = [];
   const orderNo = esc(row.orderNo);
   const add = (action, label) => buttons.push(`<button class="text-button" data-reset-action="${action}" data-order-no="${orderNo}">${label}</button>`);
-  if (row.status === 'PAYMENT_PENDING' && row.paymentStatus === 'PENDING') add('confirm-payment', '手动确认收款');
+  if (['PAYMENT_PENDING','CANCELLED'].includes(row.status) && row.paymentStatus === 'PENDING') add('confirm-payment', '手动确认收款');
   if (row.paymentStatus === 'SUCCESS') {
     add('refund', '发起全额退款');
     if (row.status === 'REVIEW_REQUIRED') add('verify-success', '核验面板状态');
