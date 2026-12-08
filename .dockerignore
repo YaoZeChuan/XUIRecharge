@@ -8,4 +8,6 @@ data
 *.exe
 dist
 build
+artifacts/*.tar.gz
+artifacts/*.tar.gz.sha256
 README.txt

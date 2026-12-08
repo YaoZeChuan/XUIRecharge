@@ -87,6 +87,25 @@ docker compose logs -f recharge
 
 服务只绑定到宿主机 `127.0.0.1:8080`，可用 Caddy 终止 HTTPS。Docker 数据保存在命名卷 `recharge-data`，容器以非 root 用户运行并使用只读根文件系统。
 
+### 使用构建好的镜像更新
+
+以下镜像适用于 Linux x86-64，对应代码提交 `71b468d`。在服务器原 Compose 项目目录获取更新后的代码和 `artifacts/` 文件后运行：
+
+```bash
+bash deploy/update.sh artifacts/xui-recharge-71b468d-compose-linux-amd64.tar.gz xui-recharge:71b468d-compose
+```
+
+脚本校验镜像包和服务器架构，保留旧镜像，停止服务后备份 `/app/data`，再使用新镜像重建容器并等待健康检查。服务会短暂停止；原 `.env` 和数据卷保持不变。备份默认保存在 `~/xui-recharge-backups/`，可通过 `XUI_BACKUP_DIR` 指定其他目录。脚本会打印旧镜像标签和备份路径；请妥善保存数据库备份。
+
+如需回退，在原 Compose 目录将脚本打印的旧镜像标签重新标记并启动：
+
+```bash
+docker tag 旧镜像标签 xui-recharge:local
+docker compose up -d --no-deps --no-build --pull never --force-recreate recharge
+```
+
+更新后数据库可能已迁移。回退前请评估是否需要按下方说明恢复备份，并考虑更新后产生的数据。
+
 ## 备份与恢复
 
 登录管理员后台，进入系统设置下载 SQLite 在线备份；服务也会在数据库目录的 `backups/` 子目录保存备份。
