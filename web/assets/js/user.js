@@ -11,7 +11,7 @@ const activeSubscriptionKey = 'flow-active-subscription-id';
 let currentSubscriptionID = '';
 let showingHistory = false;
 let currentResetRequestKey = null;
-let currentResetPlanCode = '100g';
+let currentResetPlanCode = '';
 let currentResetUncertain = false;
 let appTimezone = 'Asia/Singapore';
 let paymentEnabled = false;
@@ -19,11 +19,9 @@ let currentResetResult = null;
 let pendingReturnOrderNo = '';
 let currentLookupData = null;
 const legacyClientResetPlan = {code: '1g', name: '1 GB', trafficBytes: 1024 ** 3, pointsCost: 1, durationDays: 30};
-let clientResetPlans = [
-  {code: '100g', name: '100 GB', trafficBytes: 100 * 1024 ** 3, pointsCost: 100, durationMonths: 1},
-  {code: '200g', name: '200 GB', trafficBytes: 200 * 1024 ** 3, pointsCost: 200, durationMonths: 1},
-  {code: '300g', name: '300 GB', trafficBytes: 300 * 1024 ** 3, pointsCost: 300, durationMonths: 1},
-];
+let clientResetPlans = [];
+let plansLoaded = false;
+let plansUnavailable = false;
 
 function escapeHTML(value) {
   return String(value ?? '').replace(/[&<>"']/g, (char) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
@@ -84,6 +82,22 @@ function durationText(plan) {
   if (plan.durationDays) return `${plan.durationDays} 天`;
   if (plan.durationMonths) return `${plan.durationMonths} 个月`;
   return '期限待确认';
+}
+
+async function refreshClientResetPlans() {
+  try {
+    const data = await request('/api/public/client-reset/plans');
+    if (!Array.isArray(data.items)) throw new Error('套餐数据无效');
+    clientResetPlans = data.items;
+    paymentEnabled = data.paymentEnabled === true;
+    plansLoaded = true;
+    plansUnavailable = false;
+  } catch (error) {
+    clientResetPlans = [];
+    plansLoaded = false;
+    plansUnavailable = true;
+    throw error;
+  }
 }
 
 function previewExpiryTime(plan) {
@@ -169,7 +183,7 @@ function resetAccountView({clearInput = false, clearSavedSubscription = false} =
   currentLookupData = null;
   currentResetResult = null;
   currentResetRequestKey = null;
-  currentResetPlanCode = '100g';
+  currentResetPlanCode = '';
   currentResetUncertain = false;
   showingHistory = false;
   clientInfoPanel.replaceChildren();
@@ -332,9 +346,14 @@ function renderCheckoutSummary(plan, resetResult, pendingReset, resetBlocked, re
     ? '<button class="flow-continue-payment" id="continue-existing-payment" type="button">继续完成这笔支付 <span aria-hidden="true">↗</span></button>'
     : '';
   const pendingNote = pendingOrderNo && resetStatus === 'PAYMENT_PENDING'
-    ? `<div class="flow-pending-order"><span>◷</span><span>有一笔 ${escapeHTML(plan.name)} 待支付</span><span class="flow-history-status pending">待支付</span></div>`
+    ? `<div class="flow-pending-order"><span>◷</span><span>有一笔 ${escapeHTML(plan?.name || '套餐')} 待支付</span><span class="flow-history-status pending">待支付</span></div>`
     : '';
   const messageMarkup = messageText ? `<div class="flow-operation-message ${messageClass}" role="status">${escapeHTML(messageText)}${resetResult?.orderNo ? `<small>订单号：${escapeHTML(resetResult.orderNo)}</small>` : ''}</div>` : '';
+  if (!plan) {
+    const waiting = plansUnavailable ? '套餐加载失败，请刷新页面重试。' : plansLoaded ? '当前暂无可兑换套餐，请联系管理员。' : '正在加载套餐…';
+    const checkButton = resetBlocked || resetUncertain ? `<button class="flow-checkout" id="client-reset-button" type="button"><span>${escapeHTML(buttonText)}</span><span aria-hidden="true">→</span></button>` : '';
+    return `<section class="flow-panel flow-summary-panel"><div class="flow-summary-heading"><h2>本次充值</h2><span>ORDER SUMMARY</span></div><p class="flow-payment-note">${escapeHTML(waiting)}</p>${messageMarkup}${checkButton}</section>`;
+  }
   return `<section class="flow-panel flow-summary-panel">
     <div class="flow-summary-heading"><h2>本次充值</h2><span>ORDER SUMMARY</span></div>
     ${pendingNote}
@@ -369,13 +388,15 @@ function drawClientInfo(data, resetResult = null) {
   try { pendingReset = JSON.parse(sessionStorage.getItem(pendingKey) || 'null'); } catch { sessionStorage.removeItem(pendingKey); }
   if (!resetResult && pendingReset?.requestKey) {
     currentResetRequestKey = pendingReset.requestKey;
-    currentResetPlanCode = pendingReset.planCode || '100g';
+    currentResetPlanCode = pendingReset.planCode || '';
     currentResetUncertain = true;
   }
   const resetStatus = resetResult?.status;
   if (resetResult?.orderNo) {
     sessionStorage.setItem(pendingKey, JSON.stringify({
       planCode: resetResult.plan?.code || currentResetPlanCode,
+      planVersion: pendingReset?.planVersion || 0,
+      plan: resetResult.plan || pendingReset?.plan || null,
       requestKey: currentResetRequestKey || pendingReset?.requestKey || '',
       orderNo: resetResult.orderNo,
     }));
@@ -404,25 +425,22 @@ function drawClientInfo(data, resetResult = null) {
   const usedPercent = totalBytes > 0 ? Math.min(100, Math.max(0, (used / totalBytes) * 100)) : 0;
   const expiryLabel = snapshot.expiryTime === 0 ? '无限期限' : formatDate(snapshot.expiryTime);
   const daysLabel = snapshot.expiryTime < 0 ? '特殊期限' : snapshot.expiryTime === 0 ? '不设期限' : `剩余 ${durationDaysRemaining(snapshot.expiryTime)} 天`;
-  const requestedPlanCode = resetResult?.plan?.code || pendingReset?.planCode || currentResetPlanCode;
-  const pendingLegacyPlan = requestedPlanCode === legacyClientResetPlan.code && currentResetUncertain;
-  const plan = clientResetPlans.find((item) => item.code === requestedPlanCode) || (pendingLegacyPlan ? legacyClientResetPlan : null) || clientResetPlans.find((item) => item.code === currentResetPlanCode) || clientResetPlans[0];
-  currentResetPlanCode = plan.code;
   const resetBlocked = resetStatus === 'REVIEW_REQUIRED' || (resetStatus === 'FAILED' && resetResult?.paymentStatus === 'SUCCESS');
   const resetUncertain = currentResetUncertain || ['PAYMENT_PENDING', 'PAYMENT_CONFIRMED', 'APPLYING', 'VERIFYING'].includes(resetStatus);
+  const requestedPlanCode = resetResult?.plan?.code || pendingReset?.planCode || currentResetPlanCode;
+  const pendingLegacyPlan = requestedPlanCode === legacyClientResetPlan.code && currentResetUncertain;
+  const existingPlan = resetBlocked || resetUncertain ? (resetResult?.plan || pendingReset?.plan || (pendingLegacyPlan ? legacyClientResetPlan : null)) : null;
+  const plan = existingPlan || (resetBlocked || resetUncertain ? null : clientResetPlans.find((item) => item.code === requestedPlanCode) || clientResetPlans[0]) || null;
+  if (plan) currentResetPlanCode = plan.code;
   const planCards = clientResetPlans.map((item) => {
-    const selected = item.code === plan.code;
-    const recommend = item.code === '100g' ? '<span class="flow-plan-recommend">人气之选</span>' : '';
+    const selected = !resetBlocked && !resetUncertain && item.code === plan?.code;
     return `<label class="flow-plan-card ${selected ? 'selected' : ''}">
-      ${recommend}<input type="radio" name="reset-plan" value="${escapeHTML(item.code)}" ${selected ? 'checked' : ''} ${resetBlocked || resetUncertain ? 'disabled' : ''}>
-      <div class="flow-plan-top"><span class="flow-plan-icon">${escapeHTML(item.code === '100g' ? '↗' : item.code === '200g' ? 'Ⅱ' : 'Ⅲ')}</span><span class="flow-plan-radio"></span></div>
-      <h3>${escapeHTML(item.name)}</h3><span class="flow-plan-duration">${escapeHTML(durationText(item))} 有效期</span>
+      <input type="radio" name="reset-plan" value="${escapeHTML(item.code)}" ${selected ? 'checked' : ''} ${resetBlocked || resetUncertain ? 'disabled' : ''}>
+      <div class="flow-plan-top"><span class="flow-plan-icon">↗</span><span class="flow-plan-radio"></span></div>
+      <h3>${escapeHTML(item.name)}</h3><span class="flow-plan-duration">${escapeHTML(formatBytes(item.trafficBytes))} · ${escapeHTML(durationText(item))} 有效期</span>
       <div class="flow-plan-price"><b>${Number(item.pointsCost).toLocaleString('zh-CN')}</b><small>LDC</small></div>
     </label>`;
   }).join('');
-  const statusMessage = resetResultMessage(resetResult);
-  const statusClassName = resetStatus === 'SUCCESS' ? 'success' : resetStatus === 'REVIEW_REQUIRED' || resetUncertain ? 'review' : '';
-
   clientInfoPanel.innerHTML = `<div class="flow-dashboard-grid">
     <div class="flow-dashboard-main">
       <section class="flow-panel flow-account-panel">
@@ -446,7 +464,8 @@ function drawClientInfo(data, resetResult = null) {
 
       <section class="flow-panel flow-packages-panel">
         <div class="flow-section-head"><div><h2>为下一程，选一份流量</h2><p>付款成功后重置流量和期限，原有剩余流量不叠加。</p></div><span class="flow-section-tag">LINUX.DO CREDIT</span></div>
-        <div class="flow-plan-grid">${planCards}</div>
+        <div class="flow-plan-grid">${planCards || `<div class="flow-history-empty">${plansUnavailable ? '套餐加载失败，请刷新页面重试。' : plansLoaded ? '当前暂无可兑换套餐。' : '正在加载套餐…'}</div>`}</div>
+        ${resetBlocked || resetUncertain ? '<p class="flow-payment-note">现有订单使用下单时的套餐信息。</p>' : ''}
         <div class="flow-reset-note"><span aria-hidden="true">ⓘ</span><span><b>充值说明</b> · 套餐付款确认后，将总流量设为所选额度并清零已用流量；有效期从付款成功时按套餐期限重新计算。</span></div>
       </section>
 
@@ -511,9 +530,15 @@ function drawClientInfo(data, resetResult = null) {
     }
   });
 
-  clientInfoPanel.querySelector('#client-reset-button').addEventListener('click', async (event) => {
+  clientInfoPanel.querySelector('#client-reset-button')?.addEventListener('click', async (event) => {
     const button = event.currentTarget;
-    if (!paymentEnabled) {
+    const subscriptionID = currentSubscriptionID;
+    const pendingState = (() => {
+      try { return JSON.parse(sessionStorage.getItem(pendingKey) || 'null'); } catch { return null; }
+    })();
+    const knownOrder = resetResult?.orderNo || pendingState?.orderNo;
+    const checkingExisting = resetBlocked || resetUncertain;
+    if (!checkingExisting && !paymentEnabled) {
       try {
         const config = await request('/api/public/client-reset/plans');
         paymentEnabled = config.paymentEnabled === true;
@@ -523,49 +548,57 @@ function drawClientInfo(data, resetResult = null) {
         return;
       }
     }
-    const pendingState = (() => {
-      try { return JSON.parse(sessionStorage.getItem(pendingKey) || 'null'); } catch { return null; }
-    })();
-    const knownOrder = resetResult?.orderNo || pendingState?.orderNo;
-    const checkingExisting = resetBlocked || resetUncertain;
     const selectedPlan = clientResetPlans.find((item) => item.code === currentResetPlanCode);
     if (!checkingExisting && !selectedPlan) return;
+    const submitCode = checkingExisting ? (pendingState?.planCode || resetResult?.plan?.code || currentResetPlanCode) : selectedPlan.code;
+    const submitVersion = checkingExisting ? (pendingState?.planVersion || 0) : selectedPlan.version;
+    const submittedPlan = checkingExisting ? (pendingState?.plan || resetResult?.plan || null) : selectedPlan;
     if (!checkingExisting) {
       button.disabled = true;
       if (!await requestPurchaseConfirmation(selectedPlan)) {
         button.disabled = false;
         return;
       }
+      if (currentSubscriptionID !== subscriptionID) { button.disabled = false; return; }
     }
     if (!currentResetRequestKey) currentResetRequestKey = pendingState?.requestKey || globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    sessionStorage.setItem(pendingKey, JSON.stringify({planCode: currentResetPlanCode, requestKey: currentResetRequestKey, orderNo: knownOrder || ''}));
-    saveActiveSubscriptionID(currentSubscriptionID);
+    const requestKey = currentResetRequestKey;
+    sessionStorage.setItem(pendingKey, JSON.stringify({planCode: submitCode, planVersion: submitVersion, plan: submittedPlan, requestKey, orderNo: knownOrder || ''}));
+    saveActiveSubscriptionID(subscriptionID);
     button.disabled = true;
     button.querySelector('span:first-child').textContent = checkingExisting ? '正在查询…' : '正在创建支付…';
     try {
       if (knownOrder && checkingExisting) {
         const result = await request(`/api/public/client-reset/orders/${encodeURIComponent(knownOrder)}`, {
           method: 'POST',
-          body: JSON.stringify({subscriptionId: currentSubscriptionID}),
+          body: JSON.stringify({subscriptionId: subscriptionID}),
         });
+        if (currentSubscriptionID !== subscriptionID) return;
         drawClientInfo(currentLookupData, result);
         return;
       }
       const result = await request('/api/public/client-reset', {
         method: 'POST',
-        body: JSON.stringify({subscriptionId: currentSubscriptionID, planCode: currentResetPlanCode, requestKey: currentResetRequestKey}),
+        body: JSON.stringify({subscriptionId: subscriptionID, planCode: submitCode, planVersion: submitVersion, requestKey}),
       });
-      sessionStorage.setItem(pendingKey, JSON.stringify({planCode: currentResetPlanCode, requestKey: currentResetRequestKey, orderNo: result.orderNo || ''}));
+      sessionStorage.setItem(pendingKey, JSON.stringify({planCode: submitCode, planVersion: submitVersion, plan: result.plan || submittedPlan, requestKey, orderNo: result.orderNo || ''}));
+      if (currentSubscriptionID !== subscriptionID) return;
       if (result.paymentUrl && result.status === 'PAYMENT_PENDING') {
         window.location.assign(result.paymentUrl);
         return;
       }
       drawClientInfo(currentLookupData, result);
     } catch (error) {
+      if (currentSubscriptionID !== subscriptionID) return;
       if (error.status >= 400 && error.status < 500) {
         currentResetRequestKey = null;
         currentResetUncertain = false;
         sessionStorage.removeItem(pendingKey);
+        if (error.message.includes('套餐已变更或下架')) {
+          try { await refreshClientResetPlans(); drawClientInfo(currentLookupData); } catch {}
+          showMessage(error.message);
+          return;
+        }
         showMessage(error.message);
         clientInfoPanel.querySelectorAll('input[name="reset-plan"]').forEach((radio) => { radio.disabled = false; });
         button.querySelector('span:first-child').textContent = '重新提交支付';
@@ -653,13 +686,9 @@ fetch('/api/public/config').then((response) => response.json()).then((body) => {
   if (body?.data?.timezone) appTimezone = body.data.timezone;
 }).catch(() => {});
 
-fetch('/api/public/client-reset/plans').then((response) => response.json()).then((body) => {
-  if (body?.success) {
-    if (Array.isArray(body.data?.items) && body.data.items.length) clientResetPlans = body.data.items;
-    paymentEnabled = body.data?.paymentEnabled === true;
-    if (currentLookupData) drawClientInfo(currentLookupData, currentResetResult);
-  }
-}).catch(() => {});
+refreshClientResetPlans().catch(() => {}).finally(() => {
+  if (currentLookupData) drawClientInfo(currentLookupData, currentResetResult);
+});
 
 (async function restoreAccount() {
   const params = new URLSearchParams(window.location.search);

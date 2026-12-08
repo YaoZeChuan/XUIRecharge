@@ -20,6 +20,7 @@ func NewMock() *Mock {
 		{Email: "expired-demo", SubscriptionID: "expired-demo-sub", Enabled: true, HasEnabled: true, ExpiryMS: now.Add(-5 * 24 * time.Hour).UnixMilli(), TotalBytes: 100 * 1024 * 1024 * 1024, UploadBytes: 10 * 1024 * 1024 * 1024, DownloadBytes: 20 * 1024 * 1024 * 1024, InboundIDs: []int64{1}},
 		{Email: "unlimited-demo", SubscriptionID: "unlimited-demo-sub", Enabled: true, HasEnabled: true, ExpiryMS: 0, TotalBytes: 0, InboundIDs: []int64{2}},
 	} {
+		client.HasTrafficBreakdown = true
 		clients[client.Email] = client
 	}
 	return &Mock{clients: clients}

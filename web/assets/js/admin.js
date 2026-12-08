@@ -55,6 +55,13 @@ function bytes(value) {
 function usedBytes(value) {
   return `${(value / (1024 ** 3)).toLocaleString('zh-CN', {maximumFractionDigits: 2})} GiB`;
 }
+function trafficBytes(value) {
+  let amount = Number(value) || 0;
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+  let unit = 0;
+  while (amount >= 1024 && unit < units.length - 1) { amount /= 1024; unit++; }
+  return `${amount.toLocaleString('zh-CN', {maximumFractionDigits: 2})} ${units[unit]}`;
+}
 function resetSnapshotDetails(snapshot) {
   const expiry = snapshot.expiryTime ? date(snapshot.expiryTime) : '无限期';
   const enabled = snapshot.hasEnabled ? (snapshot.enabled ? '启用' : '停用') : '未知';
@@ -86,7 +93,7 @@ function table(headers, rows, minWidth = '') {
   return `<div class="table-wrap"><table ${minWidth ? `style="min-width:${minWidth}"` : ''}><thead><tr>${headers.map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
 }
 function setTitle(view) {
-  const titles = {dashboard:'仪表盘','client-resets':'重置记录',clients:'客户查询',settings:'系统设置'};
+  const titles = {dashboard:'仪表盘','traffic-report':'流量报表','reset-plans':'套餐管理','client-resets':'重置记录',clients:'客户查询',settings:'系统设置'};
   document.querySelector('#view-title').textContent = titles[view] || '管理后台';
   document.querySelectorAll('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === view));
 }
@@ -96,10 +103,40 @@ async function loadView(view) {
   content.innerHTML = '<div class="empty-state">正在加载…</div>';
   try {
     if (view === 'dashboard') await renderDashboard();
+    else if (view === 'traffic-report') await renderTrafficReport();
+    else if (view === 'reset-plans') await renderResetPlans();
     else if (view === 'client-resets') await renderClientResets();
     else if (view === 'clients') await renderClients();
     else await renderSettings();
   } catch (error) { content.innerHTML = `<div class="panel-card">${esc(error.message)}</div>`; }
+}
+async function renderTrafficReport(query = '') {
+  const report = await api(`/api/admin/traffic-report${query ? `?${query}` : ''}`);
+  if (currentView !== 'traffic-report') return;
+  appTimezone = report.timezone;
+  function collectionStatus(label, status) {
+    if (!status.firstSampleAt) return `${label}：尚未采集成功${status.lastAttemptAt && !status.lastAttemptOk ? '，最近一次采集失败' : ''}`;
+    return `${label}：开始于 ${date(status.firstSampleAt)}，最近成功 ${date(status.lastSuccessAt)}${!status.lastAttemptOk ? '（最近一次采集失败）' : ''}`;
+  }
+  function ranking(title, firstColumn, items, showRemaining = false) {
+    const rows = items.map((item, index) => {
+      const remaining = item.unlimitedTraffic ? '无限制' : item.remainingBytes == null ? '—' : trafficBytes(item.remainingBytes);
+      const days = item.unlimitedExpiry ? '无限期' : item.specialExpiry ? '特殊期限' : item.remainingDays == null ? '—' : `${item.remainingDays} 天`;
+      const sampled = item.detailsSampledAt ? ` title="最近采集：${esc(date(item.detailsSampledAt))}"` : '';
+      return `<tr><td>${index + 1}</td><td><strong>${esc(item.name)}</strong></td><td>${trafficBytes(item.uploadBytes)}</td><td>${trafficBytes(item.downloadBytes)}</td><td><strong>${trafficBytes(item.totalBytes)}</strong></td>${showRemaining ? `<td${sampled}>${remaining}</td><td${sampled}>${days}</td>` : ''}</tr>`;
+    });
+    return `<section class="panel-card"><h3 class="section-title">${title}</h3>${table(['排名', firstColumn, '上行', '下行', '合计', ...(showRemaining ? ['剩余流量', '剩余天数'] : [])], rows, showRemaining ? '760px' : '560px')}</section>`;
+  }
+  content.innerHTML = heading('流量统计报表', `按 ${esc(report.timezone)} 时区统计，默认显示最近 30 天。`) +
+    `<form id="traffic-filter" class="toolbar"><label>开始日期 <input type="date" name="start" value="${esc(report.start)}" required></label><label>结束日期 <input type="date" name="end" value="${esc(report.end)}" required></label><button class="button primary" type="submit">查询</button></form>` +
+    `<div class="panel-card traffic-notes"><p>${esc(collectionStatus('客户端及每日数据', report.clientStatus))}</p><p>${esc(collectionStatus('节点数据', report.nodeStatus))}</p><p>每 5 分钟采集一次，首次采集只建立基准，不包含此前历史。增量归入采集当天；跨日、停机、面板重置或手动修改计数可能造成偏差。节点使用入站计数，客户端及每日使用客户端计数，两者口径可能不同。</p><p>客户端剩余流量和剩余天数基于最近采集的面板状态，不受查询日期范围影响；不足一天按一天显示。</p>${report.hasLegacyNodeData ? '<div class="notice">修复前的节点统计可能包含历史累计流量，原数据已保留但不计入排行榜。节点数据从修复后首次采集开始统计。</div>' : ''}</div>` +
+    `<div class="traffic-rankings">${ranking('每日消耗排行榜', '日期', report.days)}${ranking('节点消耗排行榜', '节点', report.nodes)}${ranking('客户端消耗排行榜', '客户端', report.clients, true)}</div>`;
+  document.querySelector('#traffic-filter').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const params = new URLSearchParams({start: form.elements.start.value, end: form.elements.end.value});
+    try { await renderTrafficReport(params.toString()); } catch (error) { notify(error.message, 'error'); }
+  });
 }
 function resetStatusLabel(paymentStatus) {
   const labels = {NOT_REQUIRED:'旧订单未扣积分', PENDING:'等待付款', SUCCESS:'已付款', AMOUNT_MISMATCH:'金额异常', REFUNDING:'退款处理中', REFUND_UNCERTAIN:'退款待核实', REFUNDED:'已退款'};
@@ -132,7 +169,58 @@ async function renderDashboard() {
     ['待核对', stats.resetReview, '需要管理员检查'], ['今日重置', stats.todayResets, '按服务时区统计']
   ];
   const rows = resets.items.map((row) => `<tr><td><strong>${esc(row.orderNo)}</strong></td><td>${esc(row.clientEmail)}</td><td>${esc(row.planName)} · ${row.durationMonths ? `${row.durationMonths} 个月` : `${row.durationDays} 天`}</td><td>${row.pointsCost}（${resetStatusLabel(row.paymentStatus)}）</td><td>${pill(row.status)}</td><td>${date(row.createdAt)}</td></tr>`);
-  content.innerHTML = heading('重置服务概览','用户可选 100 GB / 100 LDC、200 GB / 200 LDC 或 300 GB / 300 LDC，均为 1 个月套餐；LDC 确认付款后，服务重置流量和有效期。') + `<div class="stats-grid">${items.map(([label,value,meta])=>`<div class="stat-card"><div class="stat-label">${label}</div><div class="stat-value">${Number(value || 0).toLocaleString()}</div><div class="stat-meta">${meta}</div></div>`).join('')}</div><div class="panel-card"><h3 class="section-title">最近重置</h3>${table(['订单号','客户端 ID','套餐与期限','积分状态','处理状态','时间'],rows)}</div><div class="panel-card" style="margin-top:14px"><h3 class="section-title">面板连接</h3><p class="muted">${panelStatus ? `3x-ui ${esc(panelStatus.version)} · 主面板连接正常 · 远程节点同步状态：未知` : '当前无法读取面板状态。请在系统设置中检查连接。'}</p></div>`;
+  content.innerHTML = heading('重置服务概览','用户按启用的套餐付款；LDC 确认付款后，服务重置流量和有效期。') + `<div class="stats-grid">${items.map(([label,value,meta])=>`<div class="stat-card"><div class="stat-label">${label}</div><div class="stat-value">${Number(value || 0).toLocaleString()}</div><div class="stat-meta">${meta}</div></div>`).join('')}</div><div class="panel-card"><h3 class="section-title">最近重置</h3>${table(['订单号','客户端 ID','套餐与期限','积分状态','处理状态','时间'],rows)}</div><div class="panel-card" style="margin-top:14px"><h3 class="section-title">面板连接</h3><p class="muted">${panelStatus ? `3x-ui ${esc(panelStatus.version)} · 主面板连接正常 · 远程节点同步状态：未知` : '当前无法读取面板状态。请在系统设置中检查连接。'}</p></div>`;
+}
+async function renderResetPlans() {
+  const data = await api('/api/admin/client-reset-plans');
+  if (currentView !== 'reset-plans') return;
+  const rows = data.items.map((plan) => `<tr><td><strong>${esc(plan.name)}</strong></td><td>${trafficBytes(plan.trafficBytes)}</td><td>${Number(plan.pointsCost).toLocaleString('zh-CN')} LDC</td><td>${plan.durationMonths} 个月</td><td>${plan.sortOrder}</td><td>${plan.enabled ? '<span class="status-pill success">已启用</span>' : '<span class="status-pill disabled">已停用</span>'}</td><td><button type="button" class="text-button" data-edit-plan="${esc(plan.code)}">编辑</button></td></tr>`);
+  content.innerHTML = heading('前端兑换套餐','配置名称、流量额度、积分、期限和展示顺序。停用后前端不再显示；已创建的订单仍按原套餐处理。') +
+    `<div class="panel-card"><h3 class="section-title">套餐列表</h3>${table(['名称','流量额度','价格','有效期','排序','状态','操作'], rows, '760px')}</div>` +
+    `<div class="panel-card" style="margin-top:16px"><h3 id="plan-form-title" class="section-title">新增套餐</h3><form id="reset-plan-form"><div class="form-grid">
+      <label class="field"><span>套餐名称</span><input name="planName" maxlength="80" required placeholder="例如：50 GB"></label>
+      <label class="field"><span>流量额度（GiB）</span><input name="trafficGB" type="number" min="0.01" max="${Number(data.maxTrafficGB)}" step="0.01" required></label>
+      <label class="field"><span>价格（LDC 积分）</span><input name="pointsCost" type="number" min="1" max="1000000000" step="1" required></label>
+      <label class="field"><span>有效期（月）</span><input name="durationMonths" type="number" min="1" max="120" step="1" value="1" required></label>
+      <label class="field"><span>排序（越小越靠前）</span><input name="sortOrder" type="number" min="-100000" max="100000" step="1" value="0" required></label>
+    </div><label class="checkbox-row"><input name="enabled" type="checkbox" checked>在前端启用此套餐</label><div class="modal-actions"><button class="button primary" type="submit">保存套餐</button><button class="button subtle hidden" type="button" id="cancel-plan-edit">取消编辑</button></div></form></div>`;
+  const form = document.querySelector('#reset-plan-form');
+  let editing = null;
+  const cancel = document.querySelector('#cancel-plan-edit');
+  function resetForm() {
+    editing = null;
+    form.reset();
+    document.querySelector('#plan-form-title').textContent = '新增套餐';
+    cancel.classList.add('hidden');
+  }
+  cancel.addEventListener('click', resetForm);
+  content.querySelectorAll('[data-edit-plan]').forEach((button) => button.addEventListener('click', () => {
+    const plan = data.items.find((item) => item.code === button.dataset.editPlan);
+    if (!plan) return;
+    editing = plan;
+    form.elements.planName.value = plan.name;
+    form.elements.trafficGB.value = (plan.trafficBytes / (1024 ** 3)).toFixed(2);
+    form.elements.pointsCost.value = plan.pointsCost;
+    form.elements.durationMonths.value = plan.durationMonths;
+    form.elements.sortOrder.value = plan.sortOrder;
+    form.elements.enabled.checked = plan.enabled;
+    document.querySelector('#plan-form-title').textContent = '编辑套餐';
+    cancel.classList.remove('hidden');
+    form.elements.planName.focus();
+    form.scrollIntoView({behavior:'smooth', block:'nearest'});
+  }));
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const button = form.querySelector('button[type="submit"]');
+    const payload = {name: form.elements.planName.value, trafficGB: Number(form.elements.trafficGB.value), pointsCost: Number(form.elements.pointsCost.value), durationMonths: Number(form.elements.durationMonths.value), sortOrder: Number(form.elements.sortOrder.value), enabled: form.elements.enabled.checked, version: editing?.version || 0};
+    button.disabled = true;
+    try {
+      await api(editing ? `/api/admin/client-reset-plans/${encodeURIComponent(editing.code)}` : '/api/admin/client-reset-plans', {method: editing ? 'PUT' : 'POST', body: JSON.stringify(payload)});
+      notify('套餐已保存', 'success');
+      await renderResetPlans();
+    } catch (error) { notify(error.message, 'error'); }
+    finally { button.disabled = false; }
+  });
 }
 function pager(total) {
   const first = total ? listOffset + 1 : 0;

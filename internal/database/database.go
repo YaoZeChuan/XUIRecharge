@@ -225,6 +225,75 @@ INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, strftime
 	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, strftime('%s','now') * 1000)`); err != nil {
 		return fmt.Errorf("record database migration 4: %w", err)
 	}
+	if _, err := db.Exec(`
+CREATE TABLE IF NOT EXISTS traffic_snapshots (
+  source TEXT NOT NULL, entity_id TEXT NOT NULL, owner_id TEXT NOT NULL,
+  name TEXT NOT NULL, upload_bytes INTEGER NOT NULL, download_bytes INTEGER NOT NULL,
+  reset_marker INTEGER NOT NULL DEFAULT 0, sampled_at INTEGER NOT NULL,
+  PRIMARY KEY(source, entity_id)
+);
+CREATE TABLE IF NOT EXISTS traffic_daily (
+  source TEXT NOT NULL, day TEXT NOT NULL, owner_id TEXT NOT NULL, name TEXT NOT NULL,
+  upload_bytes INTEGER NOT NULL DEFAULT 0, download_bytes INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(source, day, owner_id)
+);
+CREATE INDEX IF NOT EXISTS idx_traffic_daily_day ON traffic_daily(source, day);
+CREATE TABLE IF NOT EXISTS traffic_collection_status (
+  source TEXT PRIMARY KEY, first_sample_at INTEGER NOT NULL DEFAULT 0,
+  last_success_at INTEGER NOT NULL DEFAULT 0, last_attempt_at INTEGER NOT NULL DEFAULT 0,
+  last_attempt_ok INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (5, strftime('%s','now') * 1000);
+`); err != nil {
+		return fmt.Errorf("apply database migration 5: %w", err)
+	}
+	for _, column := range []struct{ name, definition string }{
+		{"client_quota_bytes", "INTEGER NOT NULL DEFAULT 0"},
+		{"client_expiry_ms", "INTEGER NOT NULL DEFAULT 0"},
+		{"client_details_known", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if err := ensureColumn(db, "traffic_snapshots", column.name, column.definition); err != nil {
+			return fmt.Errorf("apply database migration 6: %w", err)
+		}
+	}
+	if _, err := db.Exec(`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (6, strftime('%s','now') * 1000)`); err != nil {
+		return fmt.Errorf("record database migration 6: %w", err)
+	}
+	tx, err = db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin database migration 7: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`
+CREATE TABLE IF NOT EXISTS client_reset_plans (
+  code TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  traffic_bytes INTEGER NOT NULL CHECK(traffic_bytes > 0),
+  points_cost INTEGER NOT NULL CHECK(points_cost > 0),
+  duration_months INTEGER NOT NULL CHECK(duration_months > 0),
+  enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  version INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+INSERT INTO client_reset_plans(code,name,traffic_bytes,points_cost,duration_months,enabled,sort_order,version,created_at,updated_at)
+SELECT '100g','100 GB',107374182400,100,1,1,10,1,strftime('%s','now')*1000,strftime('%s','now')*1000
+WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version=7);
+INSERT INTO client_reset_plans(code,name,traffic_bytes,points_cost,duration_months,enabled,sort_order,version,created_at,updated_at)
+SELECT '200g','200 GB',214748364800,200,1,1,20,1,strftime('%s','now')*1000,strftime('%s','now')*1000
+WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version=7);
+INSERT INTO client_reset_plans(code,name,traffic_bytes,points_cost,duration_months,enabled,sort_order,version,created_at,updated_at)
+SELECT '300g','300 GB',322122547200,300,1,1,30,1,strftime('%s','now')*1000,strftime('%s','now')*1000
+WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version=7);
+INSERT INTO schema_migrations(version, applied_at) VALUES (7, strftime('%s','now') * 1000)
+ON CONFLICT(version) DO NOTHING;
+`); err != nil {
+		return fmt.Errorf("apply database migration 7: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit database migration 7: %w", err)
+	}
 	return nil
 }
 

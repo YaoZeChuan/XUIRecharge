@@ -85,6 +85,10 @@ func NewRouter(app *service.App, cfg config.Config, logger *slog.Logger) *gin.En
 	admin.GET("/auth/me", api.me)
 	admin.POST("/auth/change-password", api.changePassword)
 	admin.GET("/dashboard", api.dashboard)
+	admin.GET("/traffic-report", api.trafficReport)
+	admin.GET("/client-reset-plans", api.adminClientResetPlans)
+	admin.POST("/client-reset-plans", api.createClientResetPlan)
+	admin.PUT("/client-reset-plans/:code", api.updateClientResetPlan)
 	admin.GET("/client-resets", api.listClientResets)
 	admin.GET("/client-resets/:orderNo/verify", api.verifyClientResetPanel)
 	admin.POST("/client-resets/:orderNo/reconcile", api.reconcileClientReset)
@@ -123,7 +127,37 @@ func (s *apiServer) lookupClient(c *gin.Context) {
 }
 
 func (s *apiServer) clientResetPlans(c *gin.Context) {
-	write(c, http.StatusOK, "OK", "获取成功", gin.H{"items": service.ClientResetPlans(), "durationMonths": 1, "paymentEnabled": s.app.LDC != nil})
+	items, err := s.app.ListClientResetPlans(c.Request.Context(), false)
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	write(c, http.StatusOK, "OK", "获取成功", gin.H{"items": items, "paymentEnabled": s.app.LDC != nil})
+}
+
+func (s *apiServer) adminClientResetPlans(c *gin.Context) {
+	items, err := s.app.ListClientResetPlans(c.Request.Context(), true)
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	write(c, http.StatusOK, "OK", "获取成功", gin.H{"items": items, "maxTrafficGB": min(s.cfg.Recharge.MaxTrafficGBPerOrder, int64(8_388_607))})
+}
+
+func (s *apiServer) createClientResetPlan(c *gin.Context) { s.saveClientResetPlan(c, "") }
+func (s *apiServer) updateClientResetPlan(c *gin.Context) { s.saveClientResetPlan(c, c.Param("code")) }
+func (s *apiServer) saveClientResetPlan(c *gin.Context, code string) {
+	var input service.ClientResetPlanInput
+	if !bind(c, &input) {
+		return
+	}
+	admin := c.MustGet("admin").(service.Admin)
+	result, err := s.app.SaveClientResetPlan(c.Request.Context(), admin.ID, c.ClientIP(), code, input)
+	if err != nil {
+		writeError(c, err, http.StatusBadRequest)
+		return
+	}
+	write(c, http.StatusOK, "OK", "套餐已保存", result)
 }
 
 func (s *apiServer) clientResetHistory(c *gin.Context) {
@@ -146,11 +180,12 @@ func (s *apiServer) resetClient(c *gin.Context) {
 		SubscriptionID string `json:"subscriptionId"`
 		PlanCode       string `json:"planCode"`
 		RequestKey     string `json:"requestKey"`
+		PlanVersion    int64  `json:"planVersion"`
 	}
 	if !bind(c, &input) {
 		return
 	}
-	result, err := s.app.CreateClientResetCheckout(c.Request.Context(), input.SubscriptionID, input.PlanCode, input.RequestKey)
+	result, err := s.app.CreateClientResetCheckout(c.Request.Context(), input.SubscriptionID, input.PlanCode, input.RequestKey, input.PlanVersion)
 	if err != nil {
 		status := http.StatusBadGateway
 		if errors.Is(err, service.ErrClientResetRejected) {
@@ -319,6 +354,24 @@ func (s *apiServer) dashboard(c *gin.Context) {
 	result, err := s.app.Dashboard(c.Request.Context())
 	if err != nil {
 		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	write(c, http.StatusOK, "OK", "获取成功", result)
+}
+
+func (s *apiServer) trafficReport(c *gin.Context) {
+	start, end := c.Query("start"), c.Query("end")
+	if (start != "" && len(start) != 10) || (end != "" && len(end) != 10) {
+		write(c, http.StatusBadRequest, "BAD_REQUEST", "日期范围无效", nil)
+		return
+	}
+	result, err := s.app.TrafficReport(c.Request.Context(), start, end)
+	if err != nil {
+		if errors.Is(err, service.ErrInvalidTrafficDates) {
+			writeError(c, err, http.StatusBadRequest)
+		} else {
+			writeError(c, err, http.StatusInternalServerError)
+		}
 		return
 	}
 	write(c, http.StatusOK, "OK", "获取成功", result)

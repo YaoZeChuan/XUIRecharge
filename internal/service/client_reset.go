@@ -17,12 +17,6 @@ import (
 	"xui-recharge/internal/panel"
 )
 
-var clientResetPlans = map[string]ClientResetPlan{
-	"100g": {Code: "100g", Name: "100 GB", TrafficBytes: 100 * gib, PointsCost: 100, DurationMonths: 1},
-	"200g": {Code: "200g", Name: "200 GB", TrafficBytes: 200 * gib, PointsCost: 200, DurationMonths: 1},
-	"300g": {Code: "300g", Name: "300 GB", TrafficBytes: 300 * gib, PointsCost: 300, DurationMonths: 1},
-}
-
 const cancelledOrderPollWindow = 24 * time.Hour
 
 var ErrClientResetRejected = errors.New("客户端重置请求无法执行")
@@ -38,6 +32,7 @@ type ClientResetPlan struct {
 	PointsCost     int    `json:"pointsCost"`
 	DurationDays   int    `json:"durationDays,omitempty"`
 	DurationMonths int    `json:"durationMonths,omitempty"`
+	Version        int64  `json:"version,omitempty"`
 }
 
 type ClientResetResult struct {
@@ -72,15 +67,7 @@ type ClientResetListItem struct {
 	CreatedAt      int64  `json:"createdAt"`
 }
 
-func ClientResetPlans() []ClientResetPlan {
-	return []ClientResetPlan{
-		clientResetPlans["100g"],
-		clientResetPlans["200g"],
-		clientResetPlans["300g"],
-	}
-}
-
-func (a *App) CreateClientResetCheckout(ctx context.Context, subscriptionID, planCode, requestKey string) (ClientResetResult, error) {
+func (a *App) CreateClientResetCheckout(ctx context.Context, subscriptionID, planCode, requestKey string, planVersion int64) (ClientResetResult, error) {
 	if a.LDC == nil {
 		return ClientResetResult{}, errors.New("LDC 支付尚未配置")
 	}
@@ -90,12 +77,8 @@ func (a *App) CreateClientResetCheckout(ctx context.Context, subscriptionID, pla
 	subscriptionID, err := normalizeSubscriptionID(subscriptionID)
 	planCode = strings.ToLower(strings.TrimSpace(planCode))
 	requestKey = strings.TrimSpace(requestKey)
-	if err != nil || requestKey == "" || len(requestKey) > 128 {
+	if err != nil || planCode == "" || len(planCode) > 64 || requestKey == "" || len(requestKey) > 128 {
 		return ClientResetResult{}, rejectClientReset("请求参数无效")
-	}
-	plan, ok := clientResetPlans[planCode]
-	if !ok {
-		return ClientResetResult{}, rejectClientReset("请选择有效的流量套餐")
 	}
 	client, err := a.Panel.GetClientBySubscriptionID(ctx, subscriptionID)
 	if err != nil || client.Email == "" || len(client.InboundIDs) == 0 {
@@ -104,7 +87,7 @@ func (a *App) CreateClientResetCheckout(ctx context.Context, subscriptionID, pla
 	email := client.Email
 	var order ClientResetResult
 	if existing, err := a.clientResetOrderByRequestKey(ctx, requestKey); err == nil {
-		if !strings.EqualFold(existing.ClientEmail, email) || existing.Plan.Code != plan.Code {
+		if !strings.EqualFold(existing.ClientEmail, email) || existing.Plan.Code != planCode {
 			return ClientResetResult{}, rejectClientReset("请求编号已用于其他重置操作，请刷新后重试")
 		}
 		if existing.Status != "PAYMENT_PENDING" || existing.PaymentURL != "" {
@@ -115,6 +98,14 @@ func (a *App) CreateClientResetCheckout(ctx context.Context, subscriptionID, pla
 		return ClientResetResult{}, rejectClientReset("读取重置订单失败")
 	}
 	if order.OrderNo == "" {
+		settings, planErr := a.activeClientResetPlan(ctx, planCode)
+		if errors.Is(planErr, sql.ErrNoRows) || (planErr == nil && (planVersion < 1 || settings.Version != planVersion)) {
+			return ClientResetResult{}, rejectClientReset("套餐已变更或下架，请刷新后重新选择")
+		}
+		if planErr != nil {
+			return ClientResetResult{}, rejectClientReset("读取流量套餐失败")
+		}
+		plan := settings.ClientResetPlan
 		var pendingOrderNo string
 		err := a.DB.QueryRowContext(ctx, `SELECT order_no FROM client_reset_orders WHERE LOWER(client_email)=LOWER(?) AND (status IN ('PAYMENT_PENDING','PAYMENT_CONFIRMED','APPLYING','VERIFYING','REVIEW_REQUIRED') OR (payment_status='SUCCESS' AND status<>'SUCCESS')) ORDER BY created_at DESC LIMIT 1`, email).Scan(&pendingOrderNo)
 		if err == nil {
@@ -157,7 +148,7 @@ func (a *App) CreateClientResetCheckout(ctx context.Context, subscriptionID, pla
 		beforeJSON, _ := json.Marshal(before)
 		expectedJSON, _ := json.Marshal(expected)
 		created := a.nowMS()
-		inserted, err := a.DB.ExecContext(ctx, `INSERT INTO client_reset_orders(order_no,request_key,client_email,plan_code,plan_name,duration_days,duration_months,traffic_bytes,points_cost,payment_status,status,external_request_state,before_snapshot,expected_snapshot,created_at,updated_at) SELECT ?,?,?,?,?,?,?,?,?, 'PENDING','PAYMENT_PENDING','NOT_STARTED',?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM client_reset_orders WHERE LOWER(client_email)=LOWER(?) AND (status IN ('PAYMENT_PENDING','PAYMENT_CONFIRMED','APPLYING','VERIFYING','REVIEW_REQUIRED') OR (payment_status='SUCCESS' AND status<>'SUCCESS')))`, orderNo, requestKey, client.Email, plan.Code, plan.Name, plan.DurationDays, plan.DurationMonths, plan.TrafficBytes, plan.PointsCost, string(beforeJSON), string(expectedJSON), created, created, client.Email)
+		inserted, err := a.DB.ExecContext(ctx, `INSERT INTO client_reset_orders(order_no,request_key,client_email,plan_code,plan_name,duration_days,duration_months,traffic_bytes,points_cost,payment_status,status,external_request_state,before_snapshot,expected_snapshot,created_at,updated_at) SELECT ?,?,?,?,?,?,?,?,?, 'PENDING','PAYMENT_PENDING','NOT_STARTED',?,?,?,? FROM client_reset_plans WHERE code=? AND enabled=1 AND version=? AND NOT EXISTS (SELECT 1 FROM client_reset_orders WHERE LOWER(client_email)=LOWER(?) AND (status IN ('PAYMENT_PENDING','PAYMENT_CONFIRMED','APPLYING','VERIFYING','REVIEW_REQUIRED') OR (payment_status='SUCCESS' AND status<>'SUCCESS')))`, orderNo, requestKey, client.Email, plan.Code, plan.Name, plan.DurationDays, plan.DurationMonths, plan.TrafficBytes, plan.PointsCost, string(beforeJSON), string(expectedJSON), created, created, plan.Code, plan.Version, client.Email)
 		if err != nil {
 			if existing, lookupErr := a.clientResetOrderByRequestKey(ctx, requestKey); lookupErr == nil {
 				if !strings.EqualFold(existing.ClientEmail, email) || existing.Plan.Code != plan.Code {
@@ -170,6 +161,13 @@ func (a *App) CreateClientResetCheckout(ctx context.Context, subscriptionID, pla
 		if rows, rowsErr := inserted.RowsAffected(); rowsErr != nil {
 			return ClientResetResult{}, rejectClientReset("读取重置订单状态失败")
 		} else if rows != 1 {
+			latest, latestErr := a.activeClientResetPlan(ctx, planCode)
+			if errors.Is(latestErr, sql.ErrNoRows) || (latestErr == nil && latest.Version != planVersion) {
+				return ClientResetResult{}, rejectClientReset("套餐已变更或下架，请刷新后重新选择")
+			}
+			if latestErr != nil {
+				return ClientResetResult{}, rejectClientReset("读取流量套餐失败")
+			}
 			return ClientResetResult{}, rejectClientReset("该客户端已有待付款、执行中或待核对的订单，请先查询订单状态")
 		}
 		order, err = a.clientResetOrder(ctx, orderNo)
@@ -506,8 +504,24 @@ func (a *App) ApplyPaidClientReset(ctx context.Context, orderNo string) (ClientR
 		_ = a.finishClientReset(ctx, orderNo, "REVIEW_REQUIRED", "RESET_NOT_SENT", "已付款且额度和期限已更新，但无法记录流量重置请求；请管理员核对", clientSnapshot(current))
 		return a.clientResetOrder(ctx, orderNo)
 	}
+	// Serialize sampling with the reset and capture a fresh counter immediately
+	// before it, without making payment processing depend on reporting.
+	a.trafficMu.Lock()
+	a.trafficEpoch++
+	sampleCtx, cancelSample := context.WithTimeout(ctx, 2*time.Second)
+	if beforeReset, readErr := a.Panel.GetClient(sampleCtx, client.Email); readErr == nil {
+		a.saveResetTrafficSample(sampleCtx, beforeReset, false)
+	}
+	cancelSample()
 	resetErr := a.Panel.ResetTraffic(ctx, client.Email)
 	afterClient, verifyErr := a.Panel.GetClient(ctx, client.Email)
+	if verifyErr == nil {
+		sampleCtx, cancelSample := context.WithTimeout(ctx, 2*time.Second)
+		a.saveResetTrafficSample(sampleCtx, afterClient, resetErr == nil)
+		cancelSample()
+	}
+	a.trafficEpoch++
+	a.trafficMu.Unlock()
 	enabledMatches := !afterClient.HasEnabled || afterClient.Enabled
 	if verifyErr == nil && afterClient.ExpiryMS == expected.ExpiryMS && afterClient.TotalBytes == expected.TotalBytes &&
 		enabledMatches && ((resetErr == nil) || (afterClient.HasTrafficBreakdown && afterClient.UploadBytes == 0 && afterClient.DownloadBytes == 0)) {

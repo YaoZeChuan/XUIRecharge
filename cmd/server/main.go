@@ -77,6 +77,7 @@ func main() {
 		os.Exit(1)
 	}
 	cancel()
+	go app.RunTrafficCollector(workerCtx)
 	if app.LDC != nil {
 		go app.RunLDCPaymentWorker(workerCtx)
 		logger.Info("LDC payment polling enabled", "interval_seconds", cfg.LDC.PollIntervalSeconds)

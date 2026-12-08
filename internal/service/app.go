@@ -30,6 +30,9 @@ type App struct {
 	Now               func() time.Time
 	dummyPasswordHash string
 	ldcMu             sync.Mutex
+	trafficMu         sync.Mutex
+	trafficCollectMu  sync.Mutex
+	trafficEpoch      uint64
 }
 
 type Package struct {

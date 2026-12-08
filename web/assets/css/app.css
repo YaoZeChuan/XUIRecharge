@@ -95,3 +95,4 @@
   .flow-history-stat{padding:7px 6px}
   .flow-history-stat b{font-size:13px}
 }
+.traffic-notes{margin-bottom:16px;color:var(--muted);font-size:12px;line-height:1.6}.traffic-notes p{margin:3px 0}.traffic-rankings{display:grid;gap:16px}.traffic-rankings .table-wrap{max-height:460px}.traffic-rankings th{position:sticky;top:0}.traffic-rankings td:first-child{color:#7e8da0;width:64px}

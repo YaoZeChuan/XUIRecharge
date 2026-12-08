@@ -12,16 +12,19 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"xui-recharge/internal/observability"
 )
 
 type API struct {
-	baseURL *url.URL
-	token   string
-	cookie  string
-	client  *http.Client
+	baseURL           *url.URL
+	token             string
+	cookie            string
+	client            *http.Client
+	trafficMasterMu   sync.RWMutex
+	trafficMasterGUID string
 }
 
 type envelope struct {
@@ -617,6 +620,10 @@ func (a *API) postJSON(ctx context.Context, path string, body any, target any) e
 }
 
 func (a *API) requestJSON(ctx context.Context, method, path string, body, target any) error {
+	return a.requestJSONWithLogging(ctx, method, path, body, target, true)
+}
+
+func (a *API) requestJSONWithLogging(ctx context.Context, method, path string, body, target any, logExchange bool) error {
 	u, err := url.JoinPath(a.baseURL.String(), path)
 	if err != nil {
 		return fmt.Errorf("build panel URL: %w", err)
@@ -643,20 +650,29 @@ func (a *API) requestJSON(ctx context.Context, method, path string, body, target
 	if a.cookie != "" {
 		req.Header.Set("Cookie", a.cookie)
 	}
-	started := observability.LogOutgoingRequest(ctx, "3x-ui panel", req, requestBody)
+	var started time.Time
+	if logExchange {
+		started = observability.LogOutgoingRequest(ctx, "3x-ui panel", req, requestBody)
+	}
 	resp, err := a.client.Do(req)
 	if err != nil {
 		if resp != nil {
 			defer resp.Body.Close()
 			data, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-			observability.LogOutgoingResponse(ctx, "3x-ui panel", req, resp.StatusCode, resp.Header, string(data), started, readErr)
+			if logExchange {
+				observability.LogOutgoingResponse(ctx, "3x-ui panel", req, resp.StatusCode, resp.Header, string(data), started, readErr)
+			}
 		}
-		observability.LogOutgoingError(ctx, "3x-ui panel", req, started, err)
+		if logExchange {
+			observability.LogOutgoingError(ctx, "3x-ui panel", req, started, err)
+		}
 		return fmt.Errorf("panel request outcome is uncertain: %w", err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	observability.LogOutgoingResponse(ctx, "3x-ui panel", req, resp.StatusCode, resp.Header, string(data), started, err)
+	if logExchange {
+		observability.LogOutgoingResponse(ctx, "3x-ui panel", req, resp.StatusCode, resp.Header, string(data), started, err)
+	}
 	if err != nil {
 		return fmt.Errorf("read panel response: %w", err)
 	}
